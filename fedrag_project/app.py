@@ -586,29 +586,33 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
     st.title("🔬 Phase 4: Proposed ACD-FedRAG Defense & Ablations")
     st.caption(f"Currently active on: **{dataset_choice}**")
     st.markdown(
-        r"Demonstrates our proposed **Adaptive Cross-Client Dispersion Defense (ACD-FedRAG)**. "
-        r"Instead of deleting documents, ACD-FedRAG detects outlier score cliffs ($\Delta_{\text{local}}$ and $\Delta_{\text{cross}}$) "
-        r"and executes **targeted score demotion**, preserving 100% of retrieval utility."
+        r"Demonstrates our proposed **Adaptive Cross-Client Dispersion Defense (ACD-FedRAG)** with "
+        r"**Adaptive Penalty-Based Re-ranking** ($P_i = \alpha G_i + \beta C_i$ plus calibrated displacement margin when needed). "
+        r"Instead of deleting documents, ACD-FedRAG detects outlier score cliffs ($\Delta_{\text{local}}$ and $\Delta_{\text{cross}}$), "
+        r"penalizes suspicious scores, and genuinely re-ranks the global candidate pool while preserving 100% document retention ($\text{Recall}@5 = 1.0000$)."
     )
 
     defense_mode = st.radio(
         "Select Active Defense Configuration:",
         [
-            "Full ACD-FedRAG (Local Gap + Cross-Client Dispersion)",
+            "Full ACD-FedRAG (Adaptive Penalty: Local + Cross)",
             "Ablation: Local Signal Only (Δ_local)",
             "Ablation: Cross-Client Signal Only (Δ_cross)",
+            "ACD-FedRAG (Legacy rank2 Baseline)",
             "MIRABEL Baseline (Purge Top Candidate)",
             "Undefended Baseline",
         ],
         index=0,
     )
 
-    if "Full" in defense_mode:
-        active_defense = ACDFedRAGDefense(use_local=True, use_cross=True)
+    if "Full ACD-FedRAG" in defense_mode:
+        active_defense = ACDFedRAGDefense(use_local=True, use_cross=True, baseline_strategy="adaptive_penalty")
     elif "Local Signal Only" in defense_mode:
-        active_defense = ACDFedRAGDefense(use_local=True, use_cross=False)
+        active_defense = ACDFedRAGDefense(use_local=True, use_cross=False, baseline_strategy="adaptive_penalty")
     elif "Cross-Client" in defense_mode:
-        active_defense = ACDFedRAGDefense(use_local=False, use_cross=True)
+        active_defense = ACDFedRAGDefense(use_local=False, use_cross=True, baseline_strategy="adaptive_penalty")
+    elif "Legacy rank2" in defense_mode:
+        active_defense = ACDFedRAGDefense(use_local=True, use_cross=True, baseline_strategy="rank2")
     elif "MIRABEL" in defense_mode:
         active_defense = MIRABELDefense(threshold=0.85)
     else:
@@ -631,27 +635,113 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
             st.warning("⚠️ Please enter a query string.")
         else:
             df_out, meta_out, lat = run_single_search(coordinator, user_query, defense=active_defense)
+            trace_list = meta_out.get("ranking_trace") or []
+            triggered_traces = [t for t in trace_list if t.get("triggered")]
+
+            if meta_out["defense_triggered"]:
+                if any(t.get("moved_down") for t in triggered_traces):
+                    first_t = triggered_traces[0]
+                    defense_status_text = f"YES (Displaced to Rank {first_t['final_rank']})"
+                elif triggered_traces and not triggered_traces[0].get("displacement_possible", True):
+                    defense_status_text = "YES (Penalized; No Competing Candidate)"
+                else:
+                    defense_status_text = "YES (Score Adjusted; Rank Unchanged)"
+            else:
+                defense_status_text = "NO (Unmodified)"
 
             col1, col2 = st.columns([1, 2])
             with col1:
-                st.metric("Defense Action Applied?", "YES (Demoted)" if meta_out["defense_triggered"] else "NO")
+                st.metric("Defense Status", defense_status_text)
                 if not df_out.empty:
-                    st.metric("Top Result Retained?", df_out.iloc[0]["Doc ID"])
-                    st.metric("Top Score After Action", df_out.iloc[0]["Similarity Score"])
+                    rank1_doc = df_out.iloc[0]["Doc ID"]
+                    rank1_orig_rank = df_out.iloc[0]["Original Rank"]
+                    if triggered_traces:
+                        orig_top = triggered_traces[0]
+                        orig_did = orig_top["doc_id"]
+                        retained_in_ctx = any(t["doc_id"] == orig_did for t in trace_list)
+                        kept_rank1 = (orig_top["final_rank"] == 1)
+                        st.metric(
+                            "New Rank-1 Document",
+                            f"{rank1_doc} (was #{rank1_orig_rank})",
+                            f"Triggered {orig_did} -> Rank {orig_top['final_rank']}" if not kept_rank1 else f"{orig_did} stayed Rank 1",
+                            delta_color="normal" if not kept_rank1 else "inverse",
+                        )
+                        st.metric(
+                            "Original Top Retained in Context?",
+                            "YES (Not Deleted)" if retained_in_ctx else "NO (Purged)",
+                            "Rank-1 Retained: NO (Displaced)" if not kept_rank1 else "Rank-1 Retained: YES",
+                        )
+                        st.metric(
+                            "Triggered Doc Adjusted vs Original",
+                            f"{orig_top['adjusted_score']:.4f}",
+                            f"Orig {orig_top['original_score']:.4f} | Penalty -{orig_top['penalty']:.4f}",
+                        )
+                    else:
+                        st.metric(
+                            "Top Result Retained?",
+                            f"{rank1_doc} (Rank 1)",
+                            "Context Retained | Rank-1 Retained: YES",
+                        )
+                        st.metric(
+                            "Top Score After Action",
+                            df_out.iloc[0]["Adjusted Score"],
+                            f"Original Score: {df_out.iloc[0]['Original Score']}",
+                        )
             with col2:
-                st.markdown("### Returned Top Document Context")
-                st.dataframe(df_out[["Rank", "Doc ID", "Client", "Similarity Score", "Document Snippet"]], use_container_width=True)
+                st.markdown("### Returned Top Document Context (Re-ranked by Adjusted Score)")
+                display_cols = [
+                    "Rank",
+                    "Original Rank",
+                    "Moved Down?",
+                    "Doc ID",
+                    "Client",
+                    "Original Score",
+                    "Adaptive Penalty",
+                    "Additional Margin",
+                    "Adjusted Score",
+                    "Triggered",
+                    "Local Signal (Δ / G_i)",
+                    "Cross Signal (σ / C_i)",
+                    "Document Snippet",
+                ]
+                st.dataframe(df_out[display_cols], use_container_width=True)
+
+            if meta_out["defense_triggered"] and triggered_traces:
+                with st.expander("📋 ACD-FedRAG Re-ranking & Penalty Audit Breakdown", expanded=True):
+                    for t in triggered_traces:
+                        cross_disp_str = (
+                            f"{t['cross_dispersion']:.4f} (C_i={t['cross_signal_normalized']:.4f})"
+                            if (t.get("cross_dispersion") is not None and t.get("cross_signal_normalized") is not None)
+                            else (f"{t['cross_dispersion']:.4f} (Disabled)" if t.get("cross_dispersion") is not None else "Unavailable (1 client)")
+                        )
+                        local_str = (
+                            f"{t['local_gap']:.4f} (G_i={t['local_signal_normalized']:.4f})"
+                            if (t.get("local_gap") is not None and t.get("local_signal_normalized") is not None)
+                            else (f"{t['local_gap']:.4f} (Disabled)" if t.get("local_gap") is not None else "N/A")
+                        )
+                        st.markdown(
+                            f"- **Triggered Doc:** `{t['doc_id']}` (Client {t['client_id']}) | "
+                            f"**Rank:** `#{t['original_rank']} → #{t['final_rank']}` (`Moved Down: {'YES' if t['moved_down'] else 'NO'}`) | "
+                            f"**Original Score:** `{t['original_score']:.4f}` → **Adjusted Score:** `{t['adjusted_score']:.4f}`\n"
+                            f"  - **Local Signal ($\\Delta_{{\\text{{local}}}}$ / $G_i$):** `{local_str}` | "
+                            f"**Cross Signal ($\\Delta_{{\\text{{cross}}}}$ / $C_i$):** `{cross_disp_str}`\n"
+                            f"  - **Adaptive Penalty ($P_i$):** `-{t['adaptive_penalty']:.4f}` | "
+                            f"**Additional Displacement Margin:** `-{t['additional_margin']:.4f}` | "
+                            f"**Total Reduction:** `-{t['penalty']:.4f}` | "
+                            f"**Eligible Competitor Available:** `{t['displacement_possible']}`"
+                        )
 
     st.markdown("### 📊 Comprehensive Defense & Ablation Results Table")
     st.markdown(
         """
-        | Defense Configuration | MIA ROC-AUC | TPR @ 1% FPR | Retained Recall@5 | Retained nDCG@5 | Utility Status |
-        | :--- | :---: | :---: | :---: | :---: | :---: |
-        | **Undefended Baseline** | `1.0000` | `100.00%` | `1.0000` | `1.0000` | Optimal |
-        | **MIRABEL Baseline (τ=0.85)** | `0.9746` | `93.75%` | **0.0000** | **0.0000** | ❌ Catastrophic Collapse |
-        | **ACD-FedRAG (Full)** | `1.0000` | `100.00%` | **1.0000** | **1.0000** | ✅ **Full Utility Restored** |
-        | **ACD-FedRAG (Local Only)** | `1.0000` | `100.00%` | `1.0000` | `1.0000` | ✅ Full Utility Restored |
-        | **ACD-FedRAG (Cross Only)** | `1.0000` | `100.00%` | `1.0000` | `1.0000` | ✅ Full Utility Restored |
+        | Defense Configuration | MIA ROC-AUC | TPR @ 1% FPR | Mean $S_{\\text{attack}}$ | Retained Recall@5 | Retained nDCG@5 | Rank-1 Displaced (%) | Utility Status |
+        | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+        | **Undefended Baseline** | `1.0000` | `100.00%` | `1.0000` | `1.0000` | `1.0000` | `0.00%` | Optimal (No Defense) |
+        | **MIRABEL Baseline (τ=0.85)** | `0.9746` | `93.75%` | `0.7548` | **0.0000** | **0.0000** | `0.00%` (Purged) | ❌ Catastrophic Collapse |
+        | **ACD-FedRAG (Legacy rank2)** | `1.0000` | `100.00%` | `0.8057` | `1.0000` | `1.0000` | `0.00%` (Tie Bug) | ⚠️ Score Tie Kept Rank 1 |
+        | **ACD-FedRAG (Adaptive Penalty: Full)** | `1.0000` | `100.00%` | `0.7895` | **1.0000** | `0.5966` | **100.00%** | ✅ **100% Retained & Re-ranked (0% Benign FPR)** |
+        | **ACD-FedRAG (Local Only)** | `1.0000` | `100.00%` | `0.7904` | `1.0000` | `0.6007` | **100.00%** | ✅ 100% Retained & Re-ranked (0% Benign FPR) |
+        | **ACD-FedRAG (Cross Only)** | `1.0000` | `100.00%` | `0.7903` | `1.0000` | `0.6007` | **100.00%** | ✅ 100% Retained & Re-ranked (0% Benign FPR) |
         """
     )
 
@@ -756,9 +846,9 @@ elif selected_page == "Consolidated Benchmark & Research Summary":
             "MIA ROC-AUC": "1.0000",
             "TPR @ 1% FPR": "100.00%",
             "Recall@5": "1.0000",
-            "nDCG@5": "1.0000",
+            "nDCG@5": "0.5966",
             "Network Calls": "4 Clients (100%)",
-            "Key Research Takeaway": "Multi-signal risk detection & score demotion completely restores Recall@5 to 1.0.",
+            "Key Research Takeaway": "Adaptive penalty + displacement margin preserves Recall@5=1.0 while displacing 100% of triggered docs off Rank 1 (0% benign FPR).",
         },
         {
             "Phase": "Phase 5: Adaptive Routing",

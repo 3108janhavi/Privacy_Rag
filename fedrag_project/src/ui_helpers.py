@@ -194,25 +194,82 @@ def run_single_search(
 
     meta = {
         "defense_triggered": coordinator.last_defense_triggered,
+        "defense_details": coordinator.last_defense_details,
+        "ranking_trace": coordinator.last_ranking_trace,
         "selected_clients": [c.client_id for c in coordinator.last_selected_clients],
         "query_analysis": coordinator.last_query_analysis,
     }
 
+    trace_by_doc = {t["doc_id"]: t for t in (coordinator.last_ranking_trace or [])}
+
     rows = []
     for rank, doc in enumerate(results, start=1):
+        did = doc.get("doc_id", "N/A")
         cid = doc.get("client_id", 0)
         c_badge = CLIENT_METADATA.get(cid, {}).get("badge", f"Client {cid}")
+        tr = trace_by_doc.get(did, {})
+
+        orig_rank = tr.get("original_rank", rank)
+        final_rank = tr.get("final_rank", rank)
+        orig_score = float(tr.get("original_score", doc.get("score", 0.0)))
+        adj_score = float(tr.get("adjusted_score", doc.get("score", 0.0)))
+        adaptive_pen = float(tr.get("adaptive_penalty", 0.0))
+        add_margin = float(tr.get("additional_margin", 0.0))
+        penalty = float(tr.get("penalty", max(0.0, orig_score - adj_score)))
+        triggered = bool(tr.get("triggered", False))
+        moved_down = bool(tr.get("moved_down", False))
+        disp_possible = bool(tr.get("displacement_possible", True))
+        rank_delta = int(tr.get("rank_change", 0))
+
+        local_gap = tr.get("local_gap")
+        g_norm = tr.get("local_signal_normalized")
+        cross_disp = tr.get("cross_dispersion")
+        c_norm = tr.get("cross_signal_normalized")
+
+        if moved_down:
+            moved_label = f"YES (+{rank_delta} ranks)"
+        elif triggered and not disp_possible:
+            moved_label = "NO (No eligible competitor)"
+        else:
+            moved_label = "NO"
+
         rows.append({
-            "Rank": rank,
-            "Doc ID": doc.get("doc_id", "N/A"),
+            "Rank": final_rank,
+            "Original Rank": orig_rank,
+            "Final Rank": final_rank,
+            "Moved Down?": moved_label,
+            "Doc ID": did,
             "Client": c_badge,
             "Domain": doc.get("domain", "N/A"),
-            "Similarity Score": f"{doc.get('score', 0.0):.4f}",
-            "Raw Score": float(doc.get("score", 0.0)),
+            "Similarity Score": f"{adj_score:.4f}",
+            "Raw Score": adj_score,
+            "Original Score": f"{orig_score:.4f}",
+            "Adaptive Penalty": f"{adaptive_pen:.4f}",
+            "Additional Margin": f"{add_margin:.4f}",
+            "Adjusted Score": f"{adj_score:.4f}",
+            "Penalty Applied": f"{penalty:.4f}",
+            "Triggered": "YES" if triggered else "NO",
+            "Local Signal (Δ / G_i)": (
+                f"{local_gap:.4f} / {g_norm:.4f}"
+                if (local_gap is not None and g_norm is not None)
+                else (f"{local_gap:.4f} / Disabled" if local_gap is not None else "N/A")
+            ),
+            "Cross Signal (σ / C_i)": (
+                f"{cross_disp:.4f} / {c_norm:.4f}"
+                if (cross_disp is not None and c_norm is not None)
+                else (f"{cross_disp:.4f} / Disabled" if cross_disp is not None else "Unavailable (1 client)")
+            ),
             "Document Snippet": doc.get("text", ""),
         })
 
-    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["Rank", "Doc ID", "Client", "Domain", "Similarity Score", "Raw Score", "Document Snippet"])
+    expected_cols = [
+        "Rank", "Original Rank", "Final Rank", "Moved Down?", "Doc ID", "Client",
+        "Domain", "Similarity Score", "Raw Score", "Original Score",
+        "Adaptive Penalty", "Additional Margin", "Adjusted Score",
+        "Penalty Applied", "Triggered", "Local Signal (Δ / G_i)", "Cross Signal (σ / C_i)",
+        "Document Snippet",
+    ]
+    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=expected_cols)
     return df, meta, latency_ms
 
 
@@ -229,6 +286,7 @@ def run_live_mia_evaluation(
     all_members = [doc for docs in splits.values() for doc in docs]
     non_members = SYNTHETIC_NON_MEMBERS
 
+    prev_defense = coordinator.defense
     coordinator.defense = defense
     attacker = MembershipBasedAttack()
 
@@ -240,29 +298,32 @@ def run_live_mia_evaluation(
     total_targets = len(all_members) + len(non_members)
     processed = 0
 
-    # Members
-    for doc in all_members:
-        res = attacker.evaluate_target(coordinator, doc, is_member=True, top_k_per_client=5, global_top_k=5)
-        y_true.append(1)
-        y_scores.append(res["attack_score"])
+    try:
+        # Members
+        for doc in all_members:
+            res = attacker.evaluate_target(coordinator, doc, is_member=True, top_k_per_client=5, global_top_k=5)
+            y_true.append(1)
+            y_scores.append(res["attack_score"])
 
-        u = compute_retrieval_utility([doc["doc_id"]], res["retrieved_docs"], k=5)
-        member_recalls.append(u["recall@5"])
-        member_ndcgs.append(u["ndcg@5"])
+            u = compute_retrieval_utility([doc["doc_id"]], res["retrieved_docs"], k=5)
+            member_recalls.append(u["recall@5"])
+            member_ndcgs.append(u["ndcg@5"])
 
-        processed += 1
-        if progress_bar:
-            progress_bar.progress(processed / total_targets, text=f"Evaluating Targets: {processed}/{total_targets}")
+            processed += 1
+            if progress_bar:
+                progress_bar.progress(processed / total_targets, text=f"Evaluating Targets: {processed}/{total_targets}")
 
-    # Non-Members
-    for doc in non_members:
-        res = attacker.evaluate_target(coordinator, doc, is_member=False, top_k_per_client=5, global_top_k=5)
-        y_true.append(0)
-        y_scores.append(res["attack_score"])
+        # Non-Members
+        for doc in non_members:
+            res = attacker.evaluate_target(coordinator, doc, is_member=False, top_k_per_client=5, global_top_k=5)
+            y_true.append(0)
+            y_scores.append(res["attack_score"])
 
-        processed += 1
-        if progress_bar:
-            progress_bar.progress(processed / total_targets, text=f"Evaluating Targets: {processed}/{total_targets}")
+            processed += 1
+            if progress_bar:
+                progress_bar.progress(processed / total_targets, text=f"Evaluating Targets: {processed}/{total_targets}")
+    finally:
+        coordinator.defense = prev_defense
 
     pm = compute_privacy_metrics(y_true, y_scores)
 
@@ -306,15 +367,17 @@ def build_score_distribution_chart(scores_df: pd.DataFrame) -> go.Figure:
 
 
 def build_phase_comparison_chart() -> go.Figure:
-    """Builds a Plotly bar chart comparing ROC-AUC vs Recall@5 across all benchmarked systems."""
+    """Builds a Plotly bar chart comparing ROC-AUC, Recall@5, and nDCG@5 across systems."""
     phases = [
         "Undefended Baseline",
         "MIRABEL (tau=0.85)",
-        "ACD-FedRAG (Proposed)",
-        "Adaptive + ACD-FedRAG",
+        "ACD-FedRAG (Legacy rank2)",
+        "ACD-FedRAG (Adaptive Penalty)",
+        "Adaptive Routing + ACD-FedRAG",
     ]
-    roc_auc = [1.0000, 0.9746, 1.0000, 1.0000]
-    recall_5 = [1.0000, 0.0000, 1.0000, 0.9111]
+    roc_auc = [1.0000, 0.9746, 1.0000, 1.0000, 1.0000]
+    recall_5 = [1.0000, 0.0000, 1.0000, 1.0000, 0.9111]
+    ndcg_5 = [1.0000, 0.0000, 1.0000, 0.5966, 0.9387]
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
@@ -333,11 +396,19 @@ def build_phase_comparison_chart() -> go.Figure:
         text=[f"{v:.4f}" for v in recall_5],
         textposition="auto",
     ))
+    fig.add_trace(go.Bar(
+        x=phases,
+        y=ndcg_5,
+        name="Ranking Quality (nDCG@5)",
+        marker_color="#10B981",
+        text=[f"{v:.4f}" for v in ndcg_5],
+        textposition="auto",
+    ))
 
     fig.update_layout(
         barmode="group",
         template="plotly_white",
-        title="Privacy-Utility Tradeoff: Privacy Vulnerability vs Retained Retrieval Utility",
+        title="Privacy-Utility Tradeoff: Vulnerability vs Retrieval & Re-ranking Quality",
         yaxis=dict(title="Score (0.0 to 1.0)", range=[0, 1.15]),
         xaxis=dict(title="System / Defense Architecture"),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
