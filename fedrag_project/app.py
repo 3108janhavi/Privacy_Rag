@@ -636,12 +636,17 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
         else:
             df_out, meta_out, lat = run_single_search(coordinator, user_query, defense=active_defense)
             trace_list = meta_out.get("ranking_trace") or []
+            defense_details = meta_out.get("defense_details") or {}
+            strategy_used = defense_details.get("strategy", "none")
             triggered_traces = [t for t in trace_list if t.get("triggered")]
 
-            if meta_out["defense_triggered"]:
-                if any(t.get("moved_down") for t in triggered_traces):
+            if meta_out.get("defense_triggered"):
+                if strategy_used == "mirabel_purge":
+                    purged_id = defense_details.get("triggered_doc_id") or "Top Candidate"
+                    defense_status_text = f"YES (Purged {purged_id})"
+                elif any(t.get("moved_down") for t in triggered_traces):
                     first_t = triggered_traces[0]
-                    defense_status_text = f"YES (Displaced to Rank {first_t['final_rank']})"
+                    defense_status_text = f"YES (Displaced to Rank {first_t.get('final_rank', '?')})"
                 elif triggered_traces and not triggered_traces[0].get("displacement_possible", True):
                     defense_status_text = "YES (Penalized; No Competing Candidate)"
                 else:
@@ -652,18 +657,26 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
             col1, col2 = st.columns([1, 2])
             with col1:
                 st.metric("Defense Status", defense_status_text)
-                if not df_out.empty:
-                    rank1_doc = df_out.iloc[0]["Doc ID"]
-                    rank1_orig_rank = df_out.iloc[0]["Original Rank"]
+                if meta_out.get("defense_triggered") and strategy_used == "mirabel_purge":
+                    purged_id = defense_details.get("triggered_doc_id") or "N/A"
+                    orig_s = defense_details.get("original_score")
+                    orig_s_str = f"{orig_s:.4f}" if isinstance(orig_s, (int, float)) else "N/A"
+                    next_top = df_out.iloc[0]["Doc ID"] if not df_out.empty else "None"
+                    st.metric("New Rank-1 Document", next_top, f"Purged {purged_id} (Orig {orig_s_str})", delta_color="inverse")
+                    st.metric("Original Top Retained in Context?", "NO (Purged by MIRABEL)", "Rank-1 Retained: NO (Deleted)")
+                elif not df_out.empty:
+                    rank1_doc = df_out.iloc[0].get("Doc ID", "N/A")
+                    rank1_orig_rank = df_out.iloc[0].get("Original Rank", 1)
                     if triggered_traces:
                         orig_top = triggered_traces[0]
-                        orig_did = orig_top["doc_id"]
-                        retained_in_ctx = any(t["doc_id"] == orig_did for t in trace_list)
-                        kept_rank1 = (orig_top["final_rank"] == 1)
+                        orig_did = orig_top.get("doc_id", "N/A")
+                        final_r = orig_top.get("final_rank")
+                        retained_in_ctx = any(t.get("doc_id") == orig_did for t in trace_list)
+                        kept_rank1 = (final_r == 1)
                         st.metric(
                             "New Rank-1 Document",
                             f"{rank1_doc} (was #{rank1_orig_rank})",
-                            f"Triggered {orig_did} -> Rank {orig_top['final_rank']}" if not kept_rank1 else f"{orig_did} stayed Rank 1",
+                            f"Triggered {orig_did} -> Rank {final_r}" if not kept_rank1 else f"{orig_did} stayed Rank 1",
                             delta_color="normal" if not kept_rank1 else "inverse",
                         )
                         st.metric(
@@ -671,10 +684,13 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
                             "YES (Not Deleted)" if retained_in_ctx else "NO (Purged)",
                             "Rank-1 Retained: NO (Displaced)" if not kept_rank1 else "Rank-1 Retained: YES",
                         )
+                        adj_val = orig_top.get("adjusted_score", 0.0)
+                        orig_val = orig_top.get("original_score", 0.0)
+                        pen_val = orig_top.get("penalty", 0.0)
                         st.metric(
                             "Triggered Doc Adjusted vs Original",
-                            f"{orig_top['adjusted_score']:.4f}",
-                            f"Orig {orig_top['original_score']:.4f} | Penalty -{orig_top['penalty']:.4f}",
+                            f"{float(adj_val):.4f}",
+                            f"Orig {float(orig_val):.4f} | Penalty -{float(pen_val):.4f}",
                         )
                     else:
                         st.metric(
@@ -684,8 +700,8 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
                         )
                         st.metric(
                             "Top Score After Action",
-                            df_out.iloc[0]["Adjusted Score"],
-                            f"Original Score: {df_out.iloc[0]['Original Score']}",
+                            df_out.iloc[0].get("Adjusted Score", "N/A"),
+                            f"Original Score: {df_out.iloc[0].get('Original Score', 'N/A')}",
                         )
             with col2:
                 st.markdown("### Returned Top Document Context (Re-ranked by Adjusted Score)")
@@ -704,31 +720,43 @@ elif selected_page == "Phase 4: Proposed ACD-FedRAG Defense & Ablations":
                     "Cross Signal (σ / C_i)",
                     "Document Snippet",
                 ]
-                st.dataframe(df_out[display_cols], use_container_width=True)
+                available_cols = [c for c in display_cols if c in df_out.columns]
+                st.dataframe(df_out[available_cols], use_container_width=True)
 
-            if meta_out["defense_triggered"] and triggered_traces:
+            if meta_out.get("defense_triggered") and (triggered_traces or strategy_used == "mirabel_purge"):
                 with st.expander("📋 ACD-FedRAG Re-ranking & Penalty Audit Breakdown", expanded=True):
-                    for t in triggered_traces:
-                        cross_disp_str = (
-                            f"{t['cross_dispersion']:.4f} (C_i={t['cross_signal_normalized']:.4f})"
-                            if (t.get("cross_dispersion") is not None and t.get("cross_signal_normalized") is not None)
-                            else (f"{t['cross_dispersion']:.4f} (Disabled)" if t.get("cross_dispersion") is not None else "Unavailable (1 client)")
-                        )
-                        local_str = (
-                            f"{t['local_gap']:.4f} (G_i={t['local_signal_normalized']:.4f})"
-                            if (t.get("local_gap") is not None and t.get("local_signal_normalized") is not None)
-                            else (f"{t['local_gap']:.4f} (Disabled)" if t.get("local_gap") is not None else "N/A")
-                        )
+                    if triggered_traces:
+                        for t in triggered_traces:
+                            cross_disp_str = (
+                                f"{t['cross_dispersion']:.4f} (C_i={t['cross_signal_normalized']:.4f})"
+                                if (t.get("cross_dispersion") is not None and t.get("cross_signal_normalized") is not None)
+                                else (f"{t['cross_dispersion']:.4f} (Disabled)" if t.get("cross_dispersion") is not None else "Unavailable (1 client)")
+                            )
+                            local_str = (
+                                f"{t['local_gap']:.4f} (G_i={t['local_signal_normalized']:.4f})"
+                                if (t.get("local_gap") is not None and t.get("local_signal_normalized") is not None)
+                                else (f"{t['local_gap']:.4f} (Disabled)" if t.get("local_gap") is not None else "N/A")
+                            )
+                            st.markdown(
+                                f"- **Triggered Doc:** `{t.get('doc_id', 'N/A')}` (Client {t.get('client_id', '?')}) | "
+                                f"**Rank:** `#{t.get('original_rank', '?')} → #{t.get('final_rank', '?')}` (`Moved Down: {'YES' if t.get('moved_down') else 'NO'}`) | "
+                                f"**Original Score:** `{float(t.get('original_score', 0.0)):.4f}` → **Adjusted Score:** `{float(t.get('adjusted_score', 0.0)):.4f}`\n"
+                                f"  - **Local Signal ($\\Delta_{{\\text{{local}}}}$ / $G_i$):** `{local_str}` | "
+                                f"**Cross Signal ($\\Delta_{{\\text{{cross}}}}$ / $C_i$):** `{cross_disp_str}`\n"
+                                f"  - **Adaptive Penalty ($P_i$):** `-{float(t.get('adaptive_penalty', 0.0)):.4f}` | "
+                                f"**Additional Displacement Margin:** `-{float(t.get('additional_margin', 0.0)):.4f}` | "
+                                f"**Total Reduction:** `-{float(t.get('penalty', 0.0)):.4f}` | "
+                                f"**Eligible Competitor Available:** `{t.get('displacement_possible', False)}`"
+                            )
+                    else:
+                        purged_id = defense_details.get("triggered_doc_id") or "N/A"
+                        orig_r = defense_details.get("original_rank")
+                        orig_s = defense_details.get("original_score")
+                        orig_s_str = f"{orig_s:.4f}" if isinstance(orig_s, (int, float)) else "N/A"
                         st.markdown(
-                            f"- **Triggered Doc:** `{t['doc_id']}` (Client {t['client_id']}) | "
-                            f"**Rank:** `#{t['original_rank']} → #{t['final_rank']}` (`Moved Down: {'YES' if t['moved_down'] else 'NO'}`) | "
-                            f"**Original Score:** `{t['original_score']:.4f}` → **Adjusted Score:** `{t['adjusted_score']:.4f}`\n"
-                            f"  - **Local Signal ($\\Delta_{{\\text{{local}}}}$ / $G_i$):** `{local_str}` | "
-                            f"**Cross Signal ($\\Delta_{{\\text{{cross}}}}$ / $C_i$):** `{cross_disp_str}`\n"
-                            f"  - **Adaptive Penalty ($P_i$):** `-{t['adaptive_penalty']:.4f}` | "
-                            f"**Additional Displacement Margin:** `-{t['additional_margin']:.4f}` | "
-                            f"**Total Reduction:** `-{t['penalty']:.4f}` | "
-                            f"**Eligible Competitor Available:** `{t['displacement_possible']}`"
+                            f"- **MIRABEL Purged Doc:** `{purged_id}` | "
+                            f"**Original Rank:** `#{orig_r}` → **Final Rank:** `Deleted from context` | "
+                            f"**Original Score:** `{orig_s_str}`"
                         )
 
     st.markdown("### 📊 Comprehensive Defense & Ablation Results Table")

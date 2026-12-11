@@ -32,6 +32,7 @@ from data.prepare_data import KAGGLE_SPLITS_PATH, create_or_load_kaggle_dataset
 from src.client import ClientNode
 from src.coordinator import FederatedCoordinator
 from src.defense.acd_fedrag import ACDFedRAGDefense
+from src.defense.mirabel import MIRABELDefense
 from src.router.adaptive_router import QueryAnalyzerAndRouter
 from src.ui_helpers import CLIENT_METADATA, run_single_search
 
@@ -256,6 +257,110 @@ def test_case_13_and_14_coordinator_ui_and_kag_med_005_regression() -> None:
         )
 
 
+def test_case_15_last_defense_details_all_modes_and_stale_safety() -> None:
+    """Verify coordinator.last_defense_details across all defense modes, empty, error, and legacy objects."""
+    splits = create_or_load_kaggle_dataset(KAGGLE_SPLITS_PATH)
+    clients: List[ClientNode] = []
+    shared_model = None
+    for cid in sorted(splits.keys()):
+        d_name = CLIENT_METADATA[cid]["domain"]
+        c = ClientNode(client_id=cid, domain_name=d_name, model=shared_model)
+        if shared_model is None:
+            shared_model = c.model
+        c.populate_index(splits[cid])
+        clients.append(c)
+
+    # 1. Constructor initializes safe non-None last_defense_details + empty-clients reset
+    empty_coord = FederatedCoordinator(clients=[], model=shared_model)
+    assert isinstance(empty_coord.last_defense_details, dict)
+    assert empty_coord.last_defense_details["defense_applied"] is False
+    assert empty_coord.search("Empty cluster query") == []
+    assert empty_coord.last_defense_details["query"] == "Empty cluster query"
+    assert empty_coord.last_defense_details["defense_applied"] is False
+
+    coordinator = FederatedCoordinator(clients=clients, model=shared_model)
+    kag_query = next(d for d in splits[1] if d["doc_id"] == "KAG-MED-005")["text"]
+    benign_query = "Predictive maintenance vibration analysis for industrial CNC machinery and bearings"
+
+    # 2. Full ACD-FedRAG
+    df_f, meta_f, _ = run_single_search(coordinator, kag_query, defense=ACDFedRAGDefense(use_local=True, use_cross=True))
+    det_f = meta_f["defense_details"]
+    assert det_f["defense_applied"] is True
+    assert det_f["triggered_doc_id"] == "KAG-MED-005"
+    assert det_f["original_rank"] == 1 and det_f["final_rank"] == 2
+    assert det_f["moved_down"] is True
+    assert det_f["adaptive_penalty"] > 0 and det_f["additional_margin"] > 0
+    assert det_f["adjusted_score"] < det_f["original_score"]
+    assert det_f["signals"]["local_triggered"] is True and det_f["signals"]["cross_triggered"] is True
+
+    # 3. Local-only
+    _, meta_l, _ = run_single_search(coordinator, kag_query, defense=ACDFedRAGDefense(use_local=True, use_cross=False))
+    det_l = meta_l["defense_details"]
+    assert det_l["defense_applied"] is True
+    assert det_l["signals"]["use_cross"] is False
+    assert det_l["final_rank"] == 2
+
+    # 4. Cross-only
+    _, meta_c, _ = run_single_search(coordinator, kag_query, defense=ACDFedRAGDefense(use_local=False, use_cross=True))
+    det_c = meta_c["defense_details"]
+    assert det_c["defense_applied"] is True
+    assert det_c["signals"]["use_local"] is False
+    assert det_c["final_rank"] == 2
+
+    # 5. MIRABEL Purge
+    _, meta_m, _ = run_single_search(coordinator, kag_query, defense=MIRABELDefense(threshold=0.85))
+    det_m = meta_m["defense_details"]
+    assert det_m["defense_applied"] is True
+    assert det_m["strategy"] == "mirabel_purge"
+    assert det_m["triggered_doc_id"] == "KAG-MED-005"
+    assert det_m["original_rank"] == 1 and det_m["final_rank"] is None
+
+    # 6. Undefended Baseline clears previous query details
+    _, meta_u, _ = run_single_search(coordinator, kag_query, defense=None)
+    det_u = meta_u["defense_details"]
+    assert det_u["defense_applied"] is False
+    assert det_u["strategy"] == "none"
+    assert det_u["triggered_doc_id"] is None
+    assert det_u["moved_down"] is False
+
+    # 7. Benign No-Trigger Query under Full ACD-FedRAG does not leak previous state
+    _, meta_b, _ = run_single_search(coordinator, benign_query, defense=ACDFedRAGDefense())
+    det_b = meta_b["defense_details"]
+    assert det_b["query"] == benign_query
+    assert det_b["defense_applied"] is False
+    assert det_b["triggered_doc_id"] is None
+    assert det_b["moved_down"] is False
+
+    # 8. Legacy/cached coordinator lacking last_defense_details attribute does not raise AttributeError
+    class _LegacyCoordinatorStub:
+        def __init__(self) -> None:
+            self.last_defense_triggered = False
+            self.last_selected_clients = []
+            self.last_query_analysis = None
+
+        def search(self, query: str, top_k_per_client: int = 5, global_top_k: int = 5, defense=None, router=None):
+            return [{"doc_id": "LEGACY-1", "text": "legacy", "score": 0.5, "client_id": 1, "domain": "Med"}]
+
+    df_leg, meta_leg, _ = run_single_search(_LegacyCoordinatorStub(), "test legacy")  # type: ignore[arg-type]
+    assert meta_leg["defense_details"] == {}
+    assert meta_leg["ranking_trace"] == []
+    assert df_leg.iloc[0]["Doc ID"] == "LEGACY-1"
+
+    # 9. Error path resets previous triggered details cleanly
+    class _ExplodingDefense:
+        def inspect_and_defend(self, client_results):
+            raise RuntimeError("Simulated defense failure")
+
+    try:
+        coordinator.search(kag_query, defense=_ExplodingDefense())
+        assert False, "Expected RuntimeError from exploding defense"
+    except RuntimeError:
+        pass
+    assert coordinator.last_defense_triggered is False
+    assert coordinator.last_defense_details["defense_applied"] is False
+    assert "Simulated defense failure" in (coordinator.last_defense_details["error"] or "")
+
+
 def main() -> None:
     print("=" * 88)
     print(" RUNNING ADAPTIVE PENALTY RE-RANKING & DISPLACEMENT TEST SUITE")
@@ -274,8 +379,10 @@ def main() -> None:
     print(" [PASS] Case 12: Global merge + no-eligible-competitor safeguard verified")
     test_case_13_and_14_coordinator_ui_and_kag_med_005_regression()
     print(" [PASS] Case 13 & 14: Streamlit run_single_search + KAG-MED-005 Full/Local/Cross regression passed")
+    test_case_15_last_defense_details_all_modes_and_stale_safety()
+    print(" [PASS] Case 15: last_defense_details verified across Full/Local/Cross/MIRABEL/Undefended/NoTrigger/Legacy/Error")
     print("=" * 88)
-    print(" ALL 14 ADAPTIVE PENALTY & RANK DISPLACEMENT TEST CASES PASSED [100%]")
+    print(" ALL 15 ADAPTIVE PENALTY & COORDINATOR ROBUSTNESS TEST CASES PASSED [100%]")
     print("=" * 88)
 
 

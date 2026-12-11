@@ -118,11 +118,13 @@ def get_presets_for_dataset(dataset_type: str = "Synthetic Dataset") -> Dict[str
 @st.cache_resource(show_spinner="Switching Dataset & Initializing Federated Nodes...")
 def load_selected_dataset(
     dataset_type: str = "Synthetic Dataset",
+    _coordinator_version: str = "v2_defense_details",
 ) -> Tuple[FederatedCoordinator, List[ClientNode], Dict[int, List[Dict[str, Any]]]]:
     """Initializes and caches ClientNodes and FederatedCoordinator for the selected dataset.
 
     Args:
         dataset_type: 'Synthetic Dataset' or 'Real Kaggle Dataset'.
+        _coordinator_version: Schema token invalidating stale cached coordinators across upgrades.
 
     Returns:
         Tuple: (FederatedCoordinator, List[ClientNode], loaded_splits_dict)
@@ -192,15 +194,27 @@ def run_single_search(
     t1 = time.perf_counter()
     latency_ms = (t1 - t0) * 1000.0
 
+    defense_details = getattr(coordinator, "last_defense_details", None)
+    if not isinstance(defense_details, dict):
+        defense_details = {}
+    ranking_trace = getattr(coordinator, "last_ranking_trace", None)
+    if not isinstance(ranking_trace, list):
+        ranking_trace = []
+    selected_clients = getattr(coordinator, "last_selected_clients", None) or []
+
     meta = {
-        "defense_triggered": coordinator.last_defense_triggered,
-        "defense_details": coordinator.last_defense_details,
-        "ranking_trace": coordinator.last_ranking_trace,
-        "selected_clients": [c.client_id for c in coordinator.last_selected_clients],
-        "query_analysis": coordinator.last_query_analysis,
+        "defense_triggered": bool(getattr(coordinator, "last_defense_triggered", False)),
+        "defense_details": defense_details,
+        "ranking_trace": ranking_trace,
+        "selected_clients": [getattr(c, "client_id", c) for c in selected_clients],
+        "query_analysis": getattr(coordinator, "last_query_analysis", None),
     }
 
-    trace_by_doc = {t["doc_id"]: t for t in (coordinator.last_ranking_trace or [])}
+    trace_by_doc = {
+        t["doc_id"]: t
+        for t in ranking_trace
+        if isinstance(t, dict) and "doc_id" in t
+    }
 
     rows = []
     for rank, doc in enumerate(results, start=1):
